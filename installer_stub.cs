@@ -10,8 +10,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PathNote Setup")]
 [assembly: AssemblyProduct("PathNote · 路径备注")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace PathNoteSetup
 {
@@ -31,7 +31,7 @@ namespace PathNoteSetup
 
         public SetupForm()
         {
-            Text = "PathNote · 路径备注 v1.1.0 安装程序";
+            Text = "PathNote · 路径备注 v1.2.0 安装程序";
             ClientSize = new Size(520, 340);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -48,7 +48,7 @@ namespace PathNoteSetup
             Controls.Add(picIcon);
 
             Label lblTitle = new Label();
-            lblTitle.Text = "安装 PathNote · 路径备注 v1.1.0";
+            lblTitle.Text = "安装 PathNote · 路径备注 v1.2.0";
             lblTitle.Font = new Font("Microsoft YaHei UI", 13.5F, FontStyle.Bold);
             lblTitle.ForeColor = Color.FromArgb(24, 24, 27);
             lblTitle.Bounds = new Rectangle(88, 24, 400, 28);
@@ -243,7 +243,7 @@ namespace PathNoteSetup
                 if (unKey != null)
                 {
                     unKey.SetValue("DisplayName", "PathNote · 路径备注");
-                    unKey.SetValue("DisplayVersion", "1.1.0");
+                    unKey.SetValue("DisplayVersion", "1.2.0");
                     unKey.SetValue("Publisher", "PathNote Open Source");
                     unKey.SetValue("DisplayIcon", exePath);
                     unKey.SetValue("InstallLocation", targetDir);

@@ -77,6 +77,7 @@ class InlineViewSnapshot:
     is_dark_bg: bool
     items: tuple[InlineItemAnchor, ...]
     occluding_rects: tuple[tuple[int, int, int, int], ...] = ()  # Menus/popups/windows above `hwnd` in Z-order
+    is_icon_view: bool = False                                   # True for Medium/Large/Extra-Large Icon or Tile grids
 
 
 GW_HWNDPREV = 3
@@ -461,6 +462,26 @@ class InlineSensorWorker(QThread):
                         )
 
                 if matched_anchors:
+                    # Detect multi-column icon / thumbnail grid views:
+                    # In Details view every row has a distinct Y; in Icon/Tile views multiple items share the same row Y
+                    # or have wrapped multi-line label boxes (height > 38px) under narrow columns.
+                    is_icon_view = False
+                    if len(raw_rows) >= 2:
+                        row_tops = [rb[1] for _, rb in raw_rows[:24]]
+                        row_lefts = [rb[0] for _, rb in raw_rows[:24]]
+                        for i_a in range(len(row_tops)):
+                            for i_b in range(i_a + 1, len(row_tops)):
+                                if abs(row_tops[i_a] - row_tops[i_b]) <= 10 and abs(row_lefts[i_a] - row_lefts[i_b]) >= 55:
+                                    is_icon_view = True
+                                    break
+                            if is_icon_view:
+                                break
+                    if not is_icon_view and raw_rows:
+                        sample_heights = [(rb[3] - rb[1]) for _, rb in raw_rows[:10]]
+                        sample_widths = [(rb[2] - rb[0]) for _, rb in raw_rows[:10]]
+                        if max(sample_heights) >= 38 and min(sample_widths) <= 170:
+                            is_icon_view = True
+
                     occluders = collect_occluding_rects(ctx.hwnd, viewport_rect, self._own_pid)
                     snap = InlineViewSnapshot(
                         hwnd=ctx.hwnd,
@@ -469,6 +490,7 @@ class InlineSensorWorker(QThread):
                         is_dark_bg=bg_cache_dark,
                         items=tuple(matched_anchors),
                         occluding_rects=occluders,
+                        is_icon_view=is_icon_view,
                     )
                     self._emit_if_changed(snap)
                 else:

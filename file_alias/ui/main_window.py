@@ -1,12 +1,14 @@
 """
-Redesigned Main Window for FileAlias (影名) — Clean Windows 11 Fluent / Linear-Light UI.
+Redesigned Main Window for PathNote (路径备注) — Clean Windows 11 Fluent / Linear-Light UI.
 Includes left navigation rail with dynamic Category management (默认分类 + custom categories),
-custom modern list cards, animated ToggleSwitches, and grouped preference cards.
+per-item semantic color previews, pinning, broken-path health check & one-click purge,
+multi-file batch drag-and-drop import, and in-app GitHub Releases update checker.
 """
 
 from __future__ import annotations
 
 import os
+import webbrowser
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QClipboard, QDragEnterEvent, QDropEvent, QGuiApplication
 from PySide6.QtWidgets import (
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __github_repo__, __version__
 from ..autostart import is_autostart_enabled, set_autostart_enabled
 from ..config import ConfigManager
 from ..context_menu import (
@@ -37,9 +40,10 @@ from ..context_menu import (
 )
 from ..models import DEFAULT_CATEGORY, AliasEntry, normalize_path
 from ..storage import AliasStore
+from .batch_dialog import BatchAliasDialog
 from .inline_overlay import format_inline_parenthetical
-from .theme import INLINE_TEXT_COLOR_PRESETS, create_app_icon
-from .widgets import FileTypeIcon, SettingItemRow, ToggleSwitch
+from .theme import INLINE_TEXT_COLOR_PRESETS, create_app_icon, resolve_inline_color
+from .widgets import FileTypeIcon, HotkeyRecorderButton, SettingItemRow, ToggleSwitch
 
 
 _NAV_ACTIVE_CSS = (
@@ -54,8 +58,9 @@ _NAV_IDLE_CSS = (
 
 
 class _LibraryEntryCard(QWidget):
-    """Clean modern list row showing file/folder name, inline '(别名)' preview, category pill, and actions."""
+    """Clean modern list row showing file/folder name, semantic-colored '(别名)' preview, pin/category pills, and actions."""
 
+    pinToggled = Signal(object)
     editClicked = Signal(str)
     revealClicked = Signal(str)
     deleteClicked = Signal(object)
@@ -63,6 +68,7 @@ class _LibraryEntryCard(QWidget):
     def __init__(self, entry: AliasEntry, accent_hex: str) -> None:
         super().__init__()
         self.entry = entry
+        is_missing = not entry.exists
 
         row = QHBoxLayout(self)
         row.setContentsMargins(16, 11, 14, 11)
@@ -78,16 +84,27 @@ class _LibraryEntryCard(QWidget):
         top_line.setContentsMargins(0, 0, 0, 0)
         top_line.setSpacing(7)
 
+        if entry.pinned:
+            pin_pill = QLabel("★ 置顶")
+            pin_pill.setStyleSheet(
+                "font-size: 10.5px; font-weight: 600; color: #B45309; "
+                "background-color: #FEF3C7; border-radius: 4px; padding: 1px 6px;"
+            )
+            top_line.addWidget(pin_pill)
+
         name_lbl = QLabel(entry.name)
-        name_lbl.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #18181B; background: transparent;")
+        name_color = "#94A3B8" if is_missing else "#18181B"
+        name_lbl.setStyleSheet(f"font-size: 13.5px; font-weight: 600; color: {name_color}; background: transparent;")
         top_line.addWidget(name_lbl)
 
         suffix_txt = format_inline_parenthetical(entry.alias, entry.note, include_note=True)
-        if len(suffix_txt) > 24:
-            suffix_txt = suffix_txt[:23] + "…)"
+        if len(suffix_txt) > 16:
+            suffix_txt = suffix_txt[:15] + "…)"
+        item_color_hex = "#94A3B8" if is_missing else resolve_inline_color(entry.color, accent_hex, is_dark=False).name()
         suffix_lbl = QLabel(suffix_txt)
+        suffix_lbl.setToolTip(f"{entry.alias}\n{entry.note}" if entry.note else entry.alias)
         suffix_lbl.setStyleSheet(
-            f"font-size: 13px; font-weight: 500; color: {accent_hex}; background: transparent;"
+            f"font-size: 13px; font-weight: 500; color: {item_color_hex}; background: transparent;"
         )
         top_line.addWidget(suffix_lbl)
 
@@ -105,7 +122,7 @@ class _LibraryEntryCard(QWidget):
             )
         top_line.addWidget(cat_pill)
 
-        for tag in entry.tags[:2]:
+        for tag in entry.tags[:1]:
             tag_pill = QLabel(tag)
             tag_pill.setStyleSheet(
                 "font-size: 11px; color: #52525B; background-color: #F4F4F5; "
@@ -113,11 +130,11 @@ class _LibraryEntryCard(QWidget):
             )
             top_line.addWidget(tag_pill)
 
-        if not entry.exists:
-            miss_pill = QLabel("路径未找到")
+        if is_missing:
+            miss_pill = QLabel("原文件已删除")
             miss_pill.setStyleSheet(
-                "font-size: 11px; color: #DC2626; background-color: #FEF2F2; "
-                "border-radius: 4px; padding: 1px 6px;"
+                "font-size: 11px; font-weight: 600; color: #64748B; background-color: #F1F5F9; "
+                "border: 1px solid #E2E8F0; border-radius: 4px; padding: 1px 6px;"
             )
             top_line.addWidget(miss_pill)
 
@@ -125,16 +142,32 @@ class _LibraryEntryCard(QWidget):
         info_col.addLayout(top_line)
 
         path_lbl = QLabel(entry.path)
+        path_color = "#A1A1AA" if is_missing else "#71717A"
         path_lbl.setStyleSheet(
-            "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11.5px; "
-            "color: #71717A; background: transparent;"
+            f"font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11.5px; "
+            f"color: {path_color}; background: transparent;"
         )
         info_col.addWidget(path_lbl)
         row.addLayout(info_col, 1)
 
+        btn_pin = QPushButton("★" if entry.pinned else "☆")
+        btn_pin.setObjectName("GhostBtn")
+        btn_pin.setToolTip("取消置顶" if entry.pinned else "置顶到顶部")
+        btn_pin.setFixedWidth(30)
+        btn_pin.setStyleSheet(
+            "QPushButton { font-size: 14px; color: #D97706; background: transparent; border: none; border-radius: 6px; }"
+            "QPushButton:hover { background-color: #FEF3C7; }"
+            if entry.pinned
+            else "QPushButton { font-size: 14px; color: #A1A1AA; background: transparent; border: none; border-radius: 6px; }"
+            "QPushButton:hover { background-color: #F1F5F9; color: #D97706; }"
+        )
+        btn_pin.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_pin.clicked.connect(lambda: self.pinToggled.emit(entry))
+
         btn_reveal = QPushButton("定位")
         btn_reveal.setObjectName("GhostBtn")
         btn_reveal.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_reveal.setEnabled(not is_missing)
         btn_reveal.clicked.connect(lambda: self.revealClicked.emit(entry.path))
 
         btn_edit = QPushButton("编辑")
@@ -147,19 +180,23 @@ class _LibraryEntryCard(QWidget):
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_del.clicked.connect(lambda: self.deleteClicked.emit(entry))
 
+        row.addWidget(btn_pin)
         row.addWidget(btn_reveal)
         row.addWidget(btn_edit)
         row.addWidget(btn_del)
 
 
 class MainWindow(QMainWindow):
-    """Minimalist modern desktop management center for FileAlias."""
+    """Minimalist modern desktop management center for PathNote."""
 
     requestToggleAliasMode = Signal()
     requestEditAlias = Signal(str)
     requestNewAliasInCategory = Signal(str)  # emits preferred default_category
     requestRevealExplorer = Signal(str)
     requestOpenQuickSearch = Signal()
+    requestCheckUpdate = Signal()
+    hotkeyRecordingChanged = Signal(bool)
+    entriesBatchUpdated = Signal()
     configUpdated = Signal()
 
     def __init__(self, store: AliasStore, config_mgr: ConfigManager) -> None:
@@ -424,16 +461,16 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(2)
         self._page_title_lbl = QLabel("全部别名")
         self._page_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #18181B; border: none;")
-        sub_hint = QLabel("指向文件按 Alt + S 快速设别名，或直接拖入窗口")
+        sub_hint = QLabel("指向按 Alt+S 快速备注，或拖入批量归类")
         sub_hint.setStyleSheet("font-size: 11.5px; color: #71717A; border: none;")
         title_col.addWidget(self._page_title_lbl)
         title_col.addWidget(sub_hint)
         h_row.addLayout(title_col, 1)
 
         self._search_input = QLineEdit()
-        self._search_input.setPlaceholderText("搜索别名、分类或路径...")
+        self._search_input.setPlaceholderText("搜索别名、拼音首字母或路径...")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setFixedWidth(210)
+        self._search_input.setFixedWidth(182)
         self._search_input.setStyleSheet(
             "QLineEdit { background-color: #F8FAFC; border: 1px solid #E4E4E7; border-radius: 7px; padding: 6px 10px; }"
             "QLineEdit:focus { background-color: #FFFFFF; border: 1.5px solid #2563EB; }"
@@ -441,12 +478,27 @@ class MainWindow(QMainWindow):
         self._search_input.textChanged.connect(self.refresh_table)
         h_row.addWidget(self._search_input)
 
-        btn_more = QPushButton("备份")
+        self._btn_purge = QPushButton("清理失效")
+        self._btn_purge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_purge.setStyleSheet(
+            "QPushButton { font-size: 12px; font-weight: 600; color: #B45309; "
+            "background-color: #FFFBEB; border: 1px solid #FDE68A; border-radius: 7px; padding: 6px 11px; }"
+            "QPushButton:hover { background-color: #FEF3C7; border-color: #F59E0B; }"
+        )
+        self._btn_purge.clicked.connect(self._purge_missing_entries)
+        self._btn_purge.hide()
+        h_row.addWidget(self._btn_purge)
+
+        btn_more = QPushButton("维护")
         more_menu = QMenu(btn_more)
+        act_purge = QAction("一键清理失效路径记录...", self)
+        act_purge.triggered.connect(self._purge_missing_entries)
         act_imp = QAction("导入 JSON 备份...", self)
         act_imp.triggered.connect(self._import_backup)
         act_exp = QAction("导出 JSON 备份...", self)
         act_exp.triggered.connect(self._export_backup)
+        more_menu.addAction(act_purge)
+        more_menu.addSeparator()
         more_menu.addAction(act_imp)
         more_menu.addAction(act_exp)
         btn_more.setMenu(more_menu)
@@ -584,9 +636,22 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(card1)
 
-        sec2_lbl = QLabel("全局快捷键")
-        sec2_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #71717A; padding-left: 4px;")
-        layout.addWidget(sec2_lbl)
+        hk_hdr = QHBoxLayout()
+        hk_hdr.setContentsMargins(4, 0, 4, 0)
+        sec2_lbl = QLabel("全局快捷键（点击按钮后直接按下新组合键即刻生效）")
+        sec2_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #71717A;")
+        btn_reset_hk = QPushButton("恢复默认")
+        btn_reset_hk.setObjectName("GhostBtn")
+        btn_reset_hk.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_reset_hk.setStyleSheet(
+            "QPushButton { font-size: 11.5px; color: #2563EB; background: transparent; border: none; padding: 2px 6px; border-radius: 5px; }"
+            "QPushButton:hover { background-color: #EFF6FF; }"
+        )
+        btn_reset_hk.clicked.connect(self._reset_default_hotkeys)
+        hk_hdr.addWidget(sec2_lbl)
+        hk_hdr.addStretch(1)
+        hk_hdr.addWidget(btn_reset_hk)
+        layout.addLayout(hk_hdr)
 
         card2 = QFrame()
         card2.setStyleSheet("QFrame { background-color: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 10px; }")
@@ -594,31 +659,23 @@ class MainWindow(QMainWindow):
         c2_layout.setContentsMargins(0, 0, 0, 0)
         c2_layout.setSpacing(0)
 
-        self._hk_toggle_edit = QLineEdit(cfg.hotkey_toggle)
-        self._hk_toggle_edit.setFixedWidth(136)
-        self._hk_toggle_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        c2_layout.addWidget(SettingItemRow("开启 / 关闭别名显示", "在任意界面一键切换行尾括号显示状态", self._hk_toggle_edit))
+        self._hk_toggle_btn = HotkeyRecorderButton(cfg.hotkey_toggle, default_hotkey="Alt+A")
+        self._hk_add_btn = HotkeyRecorderButton(cfg.hotkey_quick_add, default_hotkey="Alt+S")
+        self._hk_search_btn = HotkeyRecorderButton(cfg.hotkey_search, default_hotkey="Alt+Q")
 
-        self._hk_add_edit = QLineEdit(cfg.hotkey_quick_add)
-        self._hk_add_edit.setFixedWidth(136)
-        self._hk_add_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        c2_layout.addWidget(SettingItemRow("指向文件快速设置别名", "鼠标指向或选中某个英文文件/文件夹直接弹出备注输入框", self._hk_add_edit))
+        for slot_name, rec_btn in (
+            ("toggle", self._hk_toggle_btn),
+            ("quick_add", self._hk_add_btn),
+            ("search", self._hk_search_btn),
+        ):
+            rec_btn.recordingStateChanged.connect(self._on_hotkey_recording_changed)
+            rec_btn.hotkeyChanged.connect(lambda val, s=slot_name: self._on_hotkey_recorded(s, val))
+            rec_btn.validationError.connect(self._show_hotkey_warning)
 
-        self._hk_search_edit = QLineEdit(cfg.hotkey_search)
-        self._hk_search_edit.setFixedWidth(136)
-        self._hk_search_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        hk_save_wrap = QWidget()
-        hkw_row = QHBoxLayout(hk_save_wrap)
-        hkw_row.setContentsMargins(0, 0, 0, 0)
-        hkw_row.setSpacing(8)
-        hkw_row.addWidget(self._hk_search_edit)
-        btn_apply_hk = QPushButton("应用热键")
-        btn_apply_hk.setObjectName("PrimaryBtn")
-        btn_apply_hk.clicked.connect(self._save_settings)
-        hkw_row.addWidget(btn_apply_hk)
+        c2_layout.addWidget(SettingItemRow("开启 / 关闭别名显示", "点击右侧按钮后直接按下新组合键即可修改", self._hk_toggle_btn))
+        c2_layout.addWidget(SettingItemRow("指向文件快速设置别名", "鼠标指向或选中英文文件/文件夹直接弹出备注输入框", self._hk_add_btn))
         c2_layout.addWidget(
-            SettingItemRow("唤起全局别名搜索", "按中文别名搜索文件并支持让保存窗口直接跳转目录", hk_save_wrap, show_bottom_border=False)
+            SettingItemRow("唤起全局别名搜索", "按中文别名或拼音首字母搜索文件并直跳保存目录", self._hk_search_btn, show_bottom_border=False)
         )
         layout.addWidget(card2)
 
@@ -667,17 +724,61 @@ class MainWindow(QMainWindow):
             )
         )
 
+        self._sw_hover_long = ToggleSwitch(getattr(cfg, "hover_expand_long_notes", True))
+        self._sw_hover_long.toggled.connect(lambda _: self._auto_save_toggles())
+        c3_layout.addWidget(
+            SettingItemRow(
+                "长备注悬停展开完整浮卡",
+                "行尾显示保持精简；遇到多行或较长说明时，鼠标停留 0.4 秒自动弹出完整内容浮卡",
+                self._sw_hover_long,
+            )
+        )
+
         self._sw_hover = ToggleSwitch(cfg.show_hover_bubble)
         self._sw_hover.toggled.connect(lambda _: self._auto_save_toggles())
         c3_layout.addWidget(
             SettingItemRow(
-                "鼠标悬停浮动卡片",
-                "鼠标指向文件时额外弹出详细备注卡片",
+                "始终显示鼠标悬停卡片",
+                "为所有已设备注的文件（包括短备注）启用悬停浮动卡片",
                 self._sw_hover,
                 show_bottom_border=False,
             )
         )
         layout.addWidget(card3)
+
+        sec4_lbl = QLabel("关于与版本更新")
+        sec4_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #71717A; padding-left: 4px;")
+        layout.addWidget(sec4_lbl)
+
+        card4 = QFrame()
+        card4.setStyleSheet("QFrame { background-color: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 10px; }")
+        c4_layout = QVBoxLayout(card4)
+        c4_layout.setContentsMargins(0, 0, 0, 0)
+        c4_layout.setSpacing(0)
+
+        upd_wrap = QWidget()
+        uw_row = QHBoxLayout(upd_wrap)
+        uw_row.setContentsMargins(0, 0, 0, 0)
+        uw_row.setSpacing(8)
+        btn_gh = QPushButton("GitHub 开源主页")
+        btn_gh.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_gh.clicked.connect(lambda: webbrowser.open(f"https://github.com/{__github_repo__}"))
+        btn_check_upd = QPushButton("检查新版本")
+        btn_check_upd.setObjectName("PrimaryBtn")
+        btn_check_upd.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_check_upd.clicked.connect(self.requestCheckUpdate.emit)
+        uw_row.addWidget(btn_gh)
+        uw_row.addWidget(btn_check_upd)
+
+        c4_layout.addWidget(
+            SettingItemRow(
+                f"PathNote · 路径备注  v{__version__}",
+                "纯本地免费开源，仅在你手动点击「检查新版本」时访问 GitHub Releases",
+                upd_wrap,
+                show_bottom_border=False,
+            )
+        )
+        layout.addWidget(card4)
 
         layout.addStretch(1)
         self._refresh_color_swatches()
@@ -705,12 +806,16 @@ class MainWindow(QMainWindow):
             (self._sw_inline_note, cfg.inline_include_note),
             (self._sw_pill, cfg.inline_pill_style),
             (self._sw_panel, cfg.show_companion_panel),
+            (self._sw_hover_long, getattr(cfg, "hover_expand_long_notes", True)),
             (self._sw_hover, cfg.show_hover_bubble),
         ):
             sw.blockSignals(True)
             sw.setChecked(val)
             sw.blockSignals(False)
         self._selected_inline_color = cfg.inline_text_color or "#0F6CBD"
+        self._hk_toggle_btn.set_shortcut(cfg.hotkey_toggle)
+        self._hk_add_btn.set_shortcut(cfg.hotkey_quick_add)
+        self._hk_search_btn.set_shortcut(cfg.hotkey_search)
         self._refresh_color_swatches()
 
     def _refresh_color_swatches(self) -> None:
@@ -758,15 +863,25 @@ class MainWindow(QMainWindow):
                 item = QListWidgetItem(self._list)
                 item.setData(Qt.ItemDataRole.UserRole, entry)
                 card = _LibraryEntryCard(entry, accent_hex=accent_hex)
+                card.pinToggled.connect(self._toggle_entry_pin)
                 card.editClicked.connect(self.requestEditAlias.emit)
                 card.revealClicked.connect(self.requestRevealExplorer.emit)
                 card.deleteClicked.connect(self._delete_entry)
                 item.setSizeHint(card.sizeHint() + QSize(0, 2))
                 self._list.setItemWidget(item, card)
 
-        total = self.store.count()
+        all_entries = self.store.list_all()
+        total = len(all_entries)
+        missing_count = sum(1 for e in all_entries if not e.exists)
+        if missing_count > 0:
+            self._btn_purge.setText(f"清理失效 ({missing_count})")
+            self._btn_purge.show()
+        else:
+            self._btn_purge.hide()
+
         self._nav_btns["all"].setText(f"全部别名  ({total})" if total else "全部别名")
-        self._stats_lbl.setText(f"当前显示 {len(entries)} 项 · 共 {total} 项记录")
+        missing_hint = f" · 失效 {missing_count} 项" if missing_count else ""
+        self._stats_lbl.setText(f"当前显示 {len(entries)} 项 · 共 {total} 项记录{missing_hint}")
 
     # ---- List Context Menu & Drag-Drop ----
 
@@ -784,6 +899,10 @@ class MainWindow(QMainWindow):
             return
 
         menu = QMenu(self)
+        act_pin = QAction("取消置顶" if entry.pinned else "★ 置顶到顶部", self)
+        act_pin.triggered.connect(lambda: self._toggle_entry_pin(entry))
+        menu.addAction(act_pin)
+
         act_edit = QAction("编辑别名与分类", self)
         act_edit.triggered.connect(lambda: self.requestEditAlias.emit(entry.path))
         menu.addAction(act_edit)
@@ -841,6 +960,32 @@ class MainWindow(QMainWindow):
             self.refresh_table()
             QMessageBox.information(self, "路径已更新", f"已更新 {cnt} 条关联记录的路径。")
 
+    def _toggle_entry_pin(self, entry: AliasEntry) -> None:
+        self.store.set_pinned(entry.path, not entry.pinned)
+        self.refresh_table()
+        self.entriesBatchUpdated.emit()
+
+    def _purge_missing_entries(self) -> None:
+        missing = self.store.list_missing_entries(reconcile_first=True)
+        if not missing:
+            self.refresh_table()
+            QMessageBox.information(self, "路径体检完成", "所有记录均对应真实磁盘路径，没有需要清理的失效项。")
+            return
+        preview = "\n".join(f"• {e.name}（{e.alias}）" for e in missing[:8])
+        if len(missing) > 8:
+            preview += f"\n…… 等共 {len(missing)} 项"
+        ans = QMessageBox.question(
+            self,
+            "一键清理失效记录",
+            f"检测到 {len(missing)} 条记录对应的原始文件/文件夹已被彻底删除：\n\n{preview}\n\n"
+            "是否清理这些失效备注记录？（不会影响任何磁盘文件）",
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            removed = self.store.purge_missing_entries(reconcile_first=False)
+            self.refresh_table()
+            self.entriesBatchUpdated.emit()
+            QMessageBox.information(self, "清理完成", f"已清理 {removed} 条失效路径记录。")
+
     def _delete_entry(self, entry: AliasEntry) -> None:
         ans = QMessageBox.question(
             self,
@@ -850,9 +995,10 @@ class MainWindow(QMainWindow):
         if ans == QMessageBox.StandardButton.Yes:
             self.store.delete(entry.path)
             self.refresh_table()
+            self.entriesBatchUpdated.emit()
 
     def _export_backup(self) -> None:
-        target, _ = QFileDialog.getSaveFileName(self, "导出备份", "file_aliases_backup.json", "JSON (*.json)")
+        target, _ = QFileDialog.getSaveFileName(self, "导出备份", "pathnote_backup.json", "JSON (*.json)")
         if target:
             cnt = self.store.export_json(target)
             QMessageBox.information(self, "导出完成", f"已导出 {cnt} 条记录。")
@@ -862,6 +1008,7 @@ class MainWindow(QMainWindow):
         if src:
             cnt = self.store.import_json(src, overwrite=True)
             self.refresh_table()
+            self.entriesBatchUpdated.emit()
             QMessageBox.information(self, "导入完成", f"已导入 {cnt} 条记录。")
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -869,9 +1016,25 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        urls = event.mimeData().urls()
-        if urls and urls[0].toLocalFile():
-            self.requestEditAlias.emit(normalize_path(urls[0].toLocalFile()))
+        local_paths = [
+            normalize_path(u.toLocalFile())
+            for u in event.mimeData().urls()
+            if u.isLocalFile() and u.toLocalFile()
+        ]
+        if not local_paths:
+            return
+        if len(local_paths) == 1:
+            self.requestEditAlias.emit(local_paths[0])
+            return
+        dlg = BatchAliasDialog(
+            self.store,
+            raw_paths=local_paths,
+            default_category=self.active_category_for_new,
+            parent=self,
+        )
+        if dlg.exec() and dlg.saved_count > 0:
+            self.refresh_table()
+            self.entriesBatchUpdated.emit()
 
     # ---- Settings Persistence ----
 
@@ -899,20 +1062,64 @@ class MainWindow(QMainWindow):
             inline_pill_style=self._sw_pill.isChecked(),
             inline_text_color=self._selected_inline_color,
             show_companion_panel=self._sw_panel.isChecked(),
+            hover_expand_long_notes=self._sw_hover_long.isChecked(),
             show_hover_bubble=self._sw_hover.isChecked(),
         )
         self.configUpdated.emit()
 
+    def _on_hotkey_recording_changed(self, is_recording: bool) -> None:
+        any_rec = is_recording or any(
+            b.is_recording() for b in (self._hk_toggle_btn, self._hk_add_btn, self._hk_search_btn)
+        )
+        self.hotkeyRecordingChanged.emit(any_rec)
+        if is_recording:
+            self._hk_status_lbl.setText("正在录制快捷键：直接按下新组合键即可生效（Esc 取消，Backspace 恢复默认）")
+            self._hk_status_lbl.setStyleSheet("font-size: 12px; color: #2563EB; padding-left: 4px;")
+            self._hk_status_lbl.show()
+
+    def _show_hotkey_warning(self, msg: str) -> None:
+        self._hk_status_lbl.setText(msg)
+        self._hk_status_lbl.setStyleSheet("font-size: 12px; color: #D97706; padding-left: 4px;")
+        self._hk_status_lbl.show()
+
+    def _on_hotkey_recorded(self, slot_name: str, new_shortcut: str) -> None:
+        cfg = self.config_mgr.config
+        others = {
+            "toggle": self._hk_toggle_btn.shortcut(),
+            "quick_add": self._hk_add_btn.shortcut(),
+            "search": self._hk_search_btn.shortcut(),
+        }
+        for other_slot, val in others.items():
+            if other_slot != slot_name and val.lower() == new_shortcut.lower():
+                # Revert the conflicting slot back to its saved config value
+                old_map = {
+                    "toggle": (self._hk_toggle_btn, cfg.hotkey_toggle),
+                    "quick_add": (self._hk_add_btn, cfg.hotkey_quick_add),
+                    "search": (self._hk_search_btn, cfg.hotkey_search),
+                }
+                btn, old_val = old_map[slot_name]
+                btn.set_shortcut(old_val)
+                self._show_hotkey_warning(f"快捷键 {new_shortcut} 与其他功能冲突，请更换其他组合键")
+                return
+        self._save_settings()
+
+    def _reset_default_hotkeys(self) -> None:
+        self._hk_toggle_btn.set_shortcut("Alt+A")
+        self._hk_add_btn.set_shortcut("Alt+S")
+        self._hk_search_btn.set_shortcut("Alt+Q")
+        self._save_settings()
+
     def _save_settings(self) -> None:
         self.config_mgr.update(
-            hotkey_toggle=self._hk_toggle_edit.text().strip() or "Alt+A",
-            hotkey_search=self._hk_search_edit.text().strip() or "Alt+Q",
-            hotkey_quick_add=self._hk_add_edit.text().strip() or "Alt+S",
+            hotkey_toggle=self._hk_toggle_btn.shortcut() or "Alt+A",
+            hotkey_search=self._hk_search_btn.shortcut() or "Alt+Q",
+            hotkey_quick_add=self._hk_add_btn.shortcut() or "Alt+S",
             show_inline_suffix=self._sw_inline.isChecked(),
             inline_include_note=self._sw_inline_note.isChecked(),
             inline_pill_style=self._sw_pill.isChecked(),
             inline_text_color=self._selected_inline_color,
             show_companion_panel=self._sw_panel.isChecked(),
+            hover_expand_long_notes=self._sw_hover_long.isChecked(),
             show_hover_bubble=self._sw_hover.isChecked(),
         )
         self.sync_mode_button()

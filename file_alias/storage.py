@@ -19,14 +19,16 @@ from .models import (
     normalize_key,
     normalize_path,
 )
+from .pinyin_util import match_pinyin_initials
 
 
 PRESET_COLORS = [
-    ("#0F6CBD", "静谧蓝"),
-    ("#64748B", "岩石灰"),
-    ("#059669", "青松绿"),
+    ("#0F6CBD", "经典蓝"),
+    ("#059669", "稳定绿"),
+    ("#DC2626", "警戒红"),
     ("#B45309", "暖琥珀"),
     ("#6D28D9", "暮光紫"),
+    ("#64748B", "岩石灰"),
 ]
 
 
@@ -443,6 +445,51 @@ class AliasStore:
             self._index_remove(key)
             return cur.rowcount > 0
 
+    def set_pinned(self, raw_path: str | Path, pinned: bool) -> bool:
+        """Toggle pinned flag for an existing alias entry."""
+        key = normalize_key(raw_path)
+        if not key:
+            return False
+        now = time.time()
+        with self._lock:
+            entry = self._by_key.get(key)
+            if entry is None:
+                return False
+            entry.pinned = bool(pinned)
+            entry.updated_at = now
+            self._conn.execute(
+                "UPDATE aliases SET pinned = ?, updated_at = ? WHERE path_key = ?;",
+                (int(entry.pinned), now, key),
+            )
+            self._conn.commit()
+            return True
+
+    def list_missing_entries(self, reconcile_first: bool = True) -> list[AliasEntry]:
+        """Return entries whose disk paths no longer exist (after NTFS FileId auto-reconciliation)."""
+        if reconcile_first:
+            self.reconcile_moved_files(force=True)
+        with self._lock:
+            entries = list(self._by_key.values())
+        missing = [e for e in entries if not e.exists]
+        missing.sort(key=lambda e: -e.updated_at)
+        return missing
+
+    def purge_missing_entries(self, reconcile_first: bool = True) -> int:
+        """Delete all entries whose paths no longer exist on disk (safely healing moved files first)."""
+        missing = self.list_missing_entries(reconcile_first=reconcile_first)
+        if not missing:
+            return 0
+        removed = 0
+        with self._lock:
+            for entry in missing:
+                cur = self._conn.execute("DELETE FROM aliases WHERE path_key = ?", (entry.path_key,))
+                if cur.rowcount > 0:
+                    removed += 1
+                    self._index_remove(entry.path_key)
+            if removed:
+                self._conn.commit()
+        return removed
+
     def get(self, raw_path: str | Path) -> AliasEntry | None:
         key = normalize_key(raw_path)
         if not key:
@@ -546,16 +593,34 @@ class AliasStore:
             name_l = entry.name.lower()
             cat_l = entry.category.lower()
             note_l = entry.note.lower()
-            tags_l = " ".join(entry.tags).lower()
+            tags_str = " ".join(entry.tags)
+            tags_l = tags_str.lower()
             path_l = entry.path_key
             haystack = f"{alias_l} {name_l} {cat_l} {note_l} {tags_l} {path_l}"
 
-            if not all(tok in haystack for tok in tokens):
+            all_matched = True
+            pinyin_bonus = 0
+            for tok in tokens:
+                if tok in haystack:
+                    continue
+                py_best = max(
+                    match_pinyin_initials(tok, entry.alias),
+                    int(match_pinyin_initials(tok, entry.category) * 0.8),
+                    int(match_pinyin_initials(tok, entry.note) * 0.7),
+                    int(match_pinyin_initials(tok, tags_str) * 0.8),
+                )
+                if py_best > 0:
+                    pinyin_bonus = max(pinyin_bonus, py_best)
+                else:
+                    all_matched = False
+                    break
+
+            if not all_matched:
                 continue
 
             score = 0
             if entry.pinned:
-                score += 30
+                score += 35
             first = tokens[0]
             if alias_l == first:
                 score += 120
@@ -563,6 +628,8 @@ class AliasStore:
                 score += 90
             elif first in alias_l:
                 score += 70
+            elif pinyin_bonus > 0:
+                score += pinyin_bonus
             if name_l.startswith(first):
                 score += 60
             elif first in name_l:

@@ -1,4 +1,4 @@
-"""Clean modern Light Spotlight-style quick search launcher (default Alt+Q)."""
+"""Clean modern Spotlight-style quick search launcher (default Alt+Q) with Pinyin initials & Pinning."""
 
 from __future__ import annotations
 
@@ -16,16 +16,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..models import AliasEntry, WindowContext
+from ..models import DEFAULT_CATEGORY, AliasEntry, WindowContext
 from ..storage import AliasStore
 from .inline_overlay import format_inline_parenthetical
+from .theme import resolve_inline_color
 from .widgets import FileTypeIcon
 
 
 class _SearchResultRow(QWidget):
-    """Refined two-line search result row."""
+    """Refined two-line search result row with per-item semantic color and pinned star badge."""
 
-    def __init__(self, entry: AliasEntry) -> None:
+    def __init__(self, entry: AliasEntry, fallback_hex: str = "#0F6CBD") -> None:
         super().__init__()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
@@ -38,15 +39,44 @@ class _SearchResultRow(QWidget):
         mid.setSpacing(2)
 
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(7)
+
+        if entry.pinned:
+            pin_pill = QLabel("★ 置顶")
+            pin_pill.setStyleSheet(
+                "font-size: 10.5px; font-weight: 600; color: #B45309; "
+                "background-color: #FEF3C7; border-radius: 4px; padding: 1px 5px;"
+            )
+            top.addWidget(pin_pill)
+
         name_lbl = QLabel(entry.name)
-        name_lbl.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #18181B; background: transparent;")
+        name_color = "#94A3B8" if not entry.exists else "#18181B"
+        name_lbl.setStyleSheet(f"font-size: 13.5px; font-weight: 600; color: {name_color}; background: transparent;")
+
         suffix_str = format_inline_parenthetical(entry.alias, entry.note, include_note=True)
+        entry_color = resolve_inline_color(entry.color, fallback_hex, is_dark=False).name()
         alias_lbl = QLabel(suffix_str)
-        alias_lbl.setStyleSheet("font-size: 13px; color: #0F6CBD; background: transparent;")
+        alias_lbl.setStyleSheet(f"font-size: 13px; font-weight: 500; color: {entry_color}; background: transparent;")
 
         top.addWidget(name_lbl)
         top.addWidget(alias_lbl)
+
+        if entry.category and entry.category != DEFAULT_CATEGORY:
+            cat_lbl = QLabel(entry.category)
+            cat_lbl.setStyleSheet(
+                "font-size: 10.5px; color: #1D4ED8; background-color: #EFF6FF; "
+                "border-radius: 4px; padding: 1px 5px;"
+            )
+            top.addWidget(cat_lbl)
+
+        if not entry.exists:
+            miss_lbl = QLabel("已删除")
+            miss_lbl.setStyleSheet(
+                "font-size: 10.5px; color: #64748B; background-color: #F1F5F9; "
+                "border-radius: 4px; padding: 1px 5px;"
+            )
+            top.addWidget(miss_lbl)
+
         top.addStretch(1)
         mid.addLayout(top)
 
@@ -60,12 +90,13 @@ class _SearchResultRow(QWidget):
 
 
 class QuickSearchLauncher(QWidget):
-    """Minimalist Light Spotlight-style launcher for searching aliases and jumping to English paths."""
+    """Minimalist Spotlight-style launcher supporting Chinese, Pinyin initials, and one-key pinning."""
 
     requestJumpDir = Signal(object, str)
     requestSelectOrFillFile = Signal(object, str)
     requestRevealExplorer = Signal(str)
     requestEditAlias = Signal(str)
+    requestPinToggled = Signal(str, bool)
     requestToast = Signal(str)
 
     def __init__(self, store: AliasStore) -> None:
@@ -77,9 +108,10 @@ class QuickSearchLauncher(QWidget):
         )
         self.store = store
         self._paired_ctx: WindowContext | None = None
+        self._fallback_color: str = "#0F6CBD"
 
         self.setObjectName("QuickSearchRoot")
-        self.resize(640, 430)
+        self.resize(660, 445)
         self.setStyleSheet(
             """
             QWidget#QuickSearchRoot {
@@ -103,7 +135,7 @@ class QuickSearchLauncher(QWidget):
         root.addWidget(self._ctx_banner)
 
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("输入中文别名、用途或英文文件名查询...")
+        self._search_edit.setPlaceholderText("输入中文别名、拼音首字母 (如 wsdj / jlc) 或英文文件名查询...")
         self._search_edit.setStyleSheet(
             "font-size: 14.5px; padding: 9px 12px; border-radius: 8px; "
             "background-color: #F8FAFC; border: 1px solid #E4E4E7;"
@@ -120,17 +152,18 @@ class QuickSearchLauncher(QWidget):
         footer.setStyleSheet("border-top: 1px solid #F4F4F5;")
         f_layout = QHBoxLayout(footer)
         f_layout.setContentsMargins(4, 6, 4, 0)
-        hint = QLabel("Enter 跳转目录/定位   ·   Ctrl+C 复制路径   ·   Ctrl+E 编辑   ·   Esc 关闭")
-        hint.setStyleSheet("font-size: 11.5px; color: #71717A; border: none;")
+        hint = QLabel("Enter 跳转目录   ·   Ctrl+P 置顶/取消   ·   Ctrl+C 复制路径   ·   Ctrl+E 编辑   ·   Esc 关闭")
+        hint.setStyleSheet("font-size: 11px; color: #71717A; border: none;")
         self._total_lbl = QLabel("")
-        self._total_lbl.setStyleSheet("font-size: 11.5px; color: #A1A1AA; border: none;")
+        self._total_lbl.setStyleSheet("font-size: 11px; color: #A1A1AA; border: none;")
         f_layout.addWidget(hint)
         f_layout.addStretch(1)
         f_layout.addWidget(self._total_lbl)
         root.addWidget(footer)
 
-    def open_with_context(self, paired_ctx: WindowContext | None) -> None:
+    def open_with_context(self, paired_ctx: WindowContext | None, fallback_color: str = "#0F6CBD") -> None:
         self._paired_ctx = paired_ctx
+        self._fallback_color = fallback_color or "#0F6CBD"
         if paired_ctx and paired_ctx.kind == "file_dialog":
             self._ctx_banner.setText(
                 f"已关联「{paired_ctx.title or '打开/保存'}」窗口 — 按 Enter 可直接跳转到目标英文目录"
@@ -158,21 +191,24 @@ class QuickSearchLauncher(QWidget):
         self.activateWindow()
         self._search_edit.setFocus()
 
-    def _refresh_results(self) -> None:
+    def _refresh_results(self, keep_path_key: str = "") -> None:
         q = self._search_edit.text().strip()
         results = self.store.search(q)
         self._list.clear()
         self._total_lbl.setText(f"{len(results)} 项")
 
-        for entry in results[:80]:
+        select_row = 0
+        for idx, entry in enumerate(results[:80]):
             item = QListWidgetItem(self._list)
             item.setData(Qt.ItemDataRole.UserRole, entry)
-            row = _SearchResultRow(entry)
+            row = _SearchResultRow(entry, fallback_hex=self._fallback_color)
             item.setSizeHint(row.sizeHint() + QSize(0, 2))
             self._list.setItemWidget(item, row)
+            if keep_path_key and entry.path_key == keep_path_key:
+                select_row = idx
 
         if self._list.count() > 0:
-            self._list.setCurrentRow(0)
+            self._list.setCurrentRow(select_row)
 
     def _current_entry(self) -> AliasEntry | None:
         item = self._list.currentItem()
@@ -219,6 +255,15 @@ class QuickSearchLauncher(QWidget):
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 self._activate_selected()
                 return True
+            if key == Qt.Key.Key_P and (mods & Qt.KeyboardModifier.ControlModifier):
+                entry = self._current_entry()
+                if entry:
+                    new_pin = not entry.pinned
+                    self.store.set_pinned(entry.path, new_pin)
+                    self.requestPinToggled.emit(entry.path, new_pin)
+                    self._refresh_results(keep_path_key=entry.path_key)
+                    self.requestToast.emit(f"{'已置顶' if new_pin else '已取消置顶'}：{entry.alias}")
+                    return True
             if key == Qt.Key.Key_C and (mods & Qt.KeyboardModifier.ControlModifier):
                 if not self._search_edit.selectedText():
                     entry = self._current_entry()

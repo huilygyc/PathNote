@@ -17,7 +17,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 APP_NAME = "PathNote"
 
 
@@ -130,9 +130,10 @@ def build_pyinstaller_and_slim(ico_path: Path) -> Path:
 def create_portable_zip(dist_dir: Path) -> Path:
     rel_dir = ROOT / "release"
     rel_dir.mkdir(exist_ok=True)
-    # Clean old zips/installers
-    for old in rel_dir.glob("*"):
-        old.unlink(missing_ok=True)
+    # Clean old zips/installers ONLY (preserve promo videos & cover PNGs in release/)
+    for pattern in (f"{APP_NAME}_Portable_*.zip", f"{APP_NAME}_Setup_*.exe"):
+        for old in rel_dir.glob(pattern):
+            old.unlink(missing_ok=True)
 
     zip_path = rel_dir / f"{APP_NAME}_Portable_v{VERSION}_x64.zip"
     print(f"[4/5] Creating slimmed portable archive: {zip_path} ...")

@@ -16,12 +16,40 @@ from PySide6.QtGui import (
 
 
 INLINE_TEXT_COLOR_PRESETS = [
-    ("#0F6CBD", "静谧蓝"),
-    ("#64748B", "岩石灰"),
-    ("#059669", "青松绿"),
-    ("#B45309", "暖琥珀"),
-    ("#6D28D9", "暮光紫"),
+    ("#0F6CBD", "经典蓝 · 默认"),
+    ("#059669", "稳定绿 · 终稿/可用"),
+    ("#DC2626", "警戒红 · 弃用/勿动"),
+    ("#B45309", "暖琥珀 · 待确认"),
+    ("#6D28D9", "暮光紫 · 重要项目"),
+    ("#64748B", "岩石灰 · 归档备注"),
 ]
+
+
+def resolve_inline_color(entry_color: str, fallback_hex: str = "#0F6CBD", is_dark: bool = False) -> QColor:
+    """Resolve an entry's semantic display color with automatic high-contrast adaptation for dark Explorer."""
+    raw = (entry_color or "").strip()
+    # If entry still has the default blue, respect the user's global fallback preference
+    if not raw or raw.lower() == "#0f6cbd":
+        chosen = fallback_hex or "#0F6CBD"
+    else:
+        chosen = raw
+
+    if not is_dark:
+        return QColor(chosen)
+
+    dark_palette = {
+        "#0f6cbd": "#60A5FA",
+        "#059669": "#34D399",
+        "#dc2626": "#F87171",
+        "#b45309": "#FBBF24",
+        "#6d28d9": "#A78BFA",
+        "#64748b": "#CBD5E1",
+    }
+    mapped = dark_palette.get(chosen.lower())
+    if mapped:
+        return QColor(mapped)
+    c = QColor(chosen)
+    return c.lighter(140) if c.isValid() else QColor("#60A5FA")
 
 
 def render_fluent_icon_pixmap(size: int = 256, muted: bool = False) -> QPixmap:

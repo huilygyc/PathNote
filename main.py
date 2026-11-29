@@ -1,11 +1,12 @@
 """
-Entry point for FileAlias (影名) — Windows 英文路径文件与文件夹别名助手.
+Entry point for PathNote (路径备注) — Windows 英文路径文件与文件夹原位备注助手.
 Provides single-instance IPC wake-up, tray residency, and command-line triggers.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import sys
 
 from pathlib import Path
@@ -44,10 +45,15 @@ def seed_first_run_examples(store: AliasStore) -> None:
 
 
 def send_ipc_command(cmd: str) -> bool:
-    """If another instance is already running, send `cmd` to it and return True."""
+    """If another instance is already running, grant foreground permission, send `cmd`, and return True."""
     sock = QLocalSocket()
     sock.connectToServer(IPC_SERVER_NAME)
     if sock.waitForConnected(250):
+        # Explicitly allow the already-running instance to raise its window above Explorer on Win10/11
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(ctypes.c_uint(0xFFFFFFFF))
+        except Exception:
+            pass
         sock.write(cmd.encode("utf-8"))
         sock.flush()
         sock.waitForBytesWritten(250)

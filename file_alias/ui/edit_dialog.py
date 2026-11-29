@@ -1,10 +1,11 @@
-"""Clean, minimalist modal dialog to add or edit a file/folder alias with category selection and live preview."""
+"""Clean, minimalist modal dialog to add or edit a file/folder alias with per-item color, pinning, category selection, and multi-line note."""
 
 from __future__ import annotations
 
 import os
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -21,11 +23,12 @@ from PySide6.QtWidgets import (
 from ..models import DEFAULT_CATEGORY, AliasEntry, is_ascii_safe_path, normalize_category, normalize_path
 from ..storage import AliasStore
 from .inline_overlay import format_inline_parenthetical
+from .theme import INLINE_TEXT_COLOR_PRESETS
 from .widgets import FileTypeIcon
 
 
 class EditAliasDialog(QDialog):
-    """Refined Light modal for creating or editing an inline '(别名或用途)' record with category selection."""
+    """Refined Light modal for creating or editing an inline '(别名或用途)' record with semantic color & pinning."""
 
     def __init__(
         self,
@@ -39,20 +42,21 @@ class EditAliasDialog(QDialog):
         self.saved_entry: AliasEntry | None = None
         self.deleted_path: str = ""
 
-        self.setWindowTitle("设置别名与用途")
+        self.setWindowTitle("设置路径备注 · PathNote")
         self.setWindowFlags(
             (self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
             & ~Qt.WindowType.WindowContextHelpButtonHint
         )
-        self.setFixedWidth(490)
+        self.setFixedWidth(510)
 
         norm_initial = normalize_path(initial_path) if initial_path else ""
         existing = self.store.get(norm_initial) if norm_initial else None
         target_cat = existing.category if existing else normalize_category(default_category)
+        self._selected_color = (existing.color if existing and existing.color else "#0F6CBD")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 20)
-        root.setSpacing(13)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(12)
 
         # 1. Target Path Section
         path_hdr = QHBoxLayout()
@@ -86,12 +90,37 @@ class EditAliasDialog(QDialog):
         root.addWidget(lbl_alias)
 
         self._alias_edit = QLineEdit(existing.alias if existing else "")
-        self._alias_edit.setPlaceholderText("例如：华硕应用中心 / YOLOv8 最优收敛权重")
+        self._alias_edit.setPlaceholderText("例如：YOLOv8 论文终稿 / 无刷电机闭环源码")
         self._alias_edit.setStyleSheet("font-size: 14px; padding: 8px 12px;")
         self._alias_edit.textChanged.connect(self._on_inputs_changed)
         root.addWidget(self._alias_edit)
 
-        # 3. Category Selection Row (defaults to '默认分类' when untouched)
+        # 3. Semantic Color Swatches + Pin Checkbox Row
+        style_row = QHBoxLayout()
+        style_row.setSpacing(8)
+        lbl_col = QLabel("备注颜色")
+        lbl_col.setStyleSheet("font-size: 12px; font-weight: 600; color: #3F3F46;")
+        style_row.addWidget(lbl_col)
+
+        self._color_btns: dict[str, QPushButton] = {}
+        for hex_c, c_label in INLINE_TEXT_COLOR_PRESETS:
+            b = QPushButton("")
+            b.setToolTip(c_label)
+            b.setFixedSize(22, 22)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, c=hex_c: self._pick_color(c))
+            self._color_btns[hex_c] = b
+            style_row.addWidget(b)
+
+        style_row.addStretch(1)
+        self._pin_chk = QCheckBox("★ 置顶常用")
+        self._pin_chk.setToolTip("置顶后在 Alt+Q 快速搜索和管理列表始终排在最前面")
+        self._pin_chk.setChecked(bool(existing.pinned) if existing else False)
+        self._pin_chk.setStyleSheet("font-size: 12px; font-weight: 600; color: #B45309;")
+        style_row.addWidget(self._pin_chk)
+        root.addLayout(style_row)
+
+        # 4. Category Selection Row (defaults to '默认分类' when untouched)
         cat_col = QVBoxLayout()
         cat_col.setSpacing(5)
         lbl_cat = QLabel("所属分类（不选则自动归入「默认分类」）")
@@ -110,35 +139,29 @@ class EditAliasDialog(QDialog):
         cat_col.addLayout(cat_row)
         root.addLayout(cat_col)
 
-        # 4. Optional Extra Note & Tags
-        extra_row = QHBoxLayout()
-        extra_row.setSpacing(10)
+        # 5. Multi-line Detailed Note & Tags (long notes expand on hover in Explorer!)
+        lbl_n = QLabel("补充说明（选填，支持多行详细记录；过长时鼠标悬停在文件上可展开全文）")
+        lbl_n.setStyleSheet("font-size: 11.5px; color: #71717A;")
+        root.addWidget(lbl_n)
 
-        col_note = QVBoxLayout()
-        col_note.setSpacing(5)
-        lbl_n = QLabel("补充说明（选填）")
-        lbl_n.setStyleSheet("font-size: 12px; color: #71717A;")
-        self._note_edit = QLineEdit(existing.note.replace("\n", " ") if existing else "")
-        self._note_edit.setPlaceholderText("附加说明文字")
+        self._note_edit = QPlainTextEdit(existing.note if existing else "")
+        self._note_edit.setPlaceholderText("例如：学习率 1e-4，batch=16，测试集 mAP 98.6%，发板前勿改动引脚配置...")
+        self._note_edit.setFixedHeight(58)
         self._note_edit.textChanged.connect(self._on_inputs_changed)
-        col_note.addWidget(lbl_n)
-        col_note.addWidget(self._note_edit)
+        root.addWidget(self._note_edit)
 
-        col_tags = QVBoxLayout()
-        col_tags.setSpacing(5)
+        tag_row = QHBoxLayout()
+        tag_row.setSpacing(8)
         lbl_t = QLabel("标签（选填）")
         lbl_t.setStyleSheet("font-size: 12px; color: #71717A;")
         init_tags = ", ".join(existing.tags) if existing and existing.tags else ""
         self._tags_edit = QLineEdit(init_tags)
-        self._tags_edit.setPlaceholderText("如：模型, 备份")
-        col_tags.addWidget(lbl_t)
-        col_tags.addWidget(self._tags_edit)
+        self._tags_edit.setPlaceholderText("多个标签用逗号或空格分隔，如：量产版, 备份")
+        tag_row.addWidget(lbl_t)
+        tag_row.addWidget(self._tags_edit, 1)
+        root.addLayout(tag_row)
 
-        extra_row.addLayout(col_note, 3)
-        extra_row.addLayout(col_tags, 2)
-        root.addLayout(extra_row)
-
-        # 5. Live Explorer Inline Preview Card
+        # 6. Live Explorer Inline Preview Card
         preview_card = QFrame()
         preview_card.setStyleSheet(
             "QFrame { background-color: #F8FAFC; border: 1px solid #E4E4E7; border-radius: 8px; }"
@@ -161,7 +184,6 @@ class EditAliasDialog(QDialog):
         pv_layout.addWidget(self._pv_name)
 
         self._pv_suffix = QLabel("")
-        self._pv_suffix.setStyleSheet("font-size: 13px; color: #0F6CBD; border: none;")
         pv_layout.addWidget(self._pv_suffix, 1)
 
         root.addWidget(preview_card)
@@ -171,7 +193,7 @@ class EditAliasDialog(QDialog):
         self._err_lbl.hide()
         root.addWidget(self._err_lbl)
 
-        # 6. Footer Buttons
+        # 7. Footer Buttons
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
@@ -195,12 +217,29 @@ class EditAliasDialog(QDialog):
         btn_row.addWidget(btn_save)
         root.addLayout(btn_row)
 
+        self._refresh_color_swatches()
         self._on_inputs_changed()
         if norm_initial:
             self._alias_edit.setFocus()
             self._alias_edit.selectAll()
         else:
             self._path_edit.setFocus()
+
+    def _refresh_color_swatches(self) -> None:
+        for hex_c, btn in self._color_btns.items():
+            if hex_c.lower() == self._selected_color.lower():
+                btn.setStyleSheet(
+                    f"background-color: {hex_c}; border: 2.5px solid #18181B; border-radius: 11px;"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"background-color: {hex_c}; border: 1px solid #D4D4D8; border-radius: 11px;"
+                )
+
+    def _pick_color(self, hex_c: str) -> None:
+        self._selected_color = hex_c
+        self._refresh_color_swatches()
+        self._on_inputs_changed()
 
     def _populate_categories(self, selected: str = DEFAULT_CATEGORY) -> None:
         self._cat_combo.clear()
@@ -228,9 +267,12 @@ class EditAliasDialog(QDialog):
             existing = self.store.get(norm)
             if existing and not self._alias_edit.text().strip():
                 self._alias_edit.setText(existing.alias)
-                self._note_edit.setText(existing.note.replace("\n", " "))
+                self._note_edit.setPlainText(existing.note)
                 self._tags_edit.setText(", ".join(existing.tags))
                 self._populate_categories(selected=existing.category)
+                self._selected_color = existing.color or "#0F6CBD"
+                self._pin_chk.setChecked(existing.pinned)
+                self._refresh_color_swatches()
                 self._del_btn.setVisible(True)
         self._on_inputs_changed()
 
@@ -262,11 +304,12 @@ class EditAliasDialog(QDialog):
         self._pv_name.setText(base)
 
         alias_txt = self._alias_edit.text().strip()
-        note_txt = self._note_edit.text().strip()
+        note_txt = self._note_edit.toPlainText().strip()
         suffix = format_inline_parenthetical(alias_txt or "在此显示别名", note_txt, include_note=True)
-        if len(suffix) > 18:
-            suffix = suffix[:17] + "…)"
+        if len(suffix) > 20:
+            suffix = suffix[:19] + "…)"
         self._pv_suffix.setText(suffix)
+        self._pv_suffix.setStyleSheet(f"font-size: 13px; font-weight: 500; color: {self._selected_color}; border: none;")
 
     def _browse_file(self) -> None:
         start = self._path_edit.text().strip() or os.path.expanduser("~")
@@ -299,15 +342,14 @@ class EditAliasDialog(QDialog):
         raw_tags = self._tags_edit.text().replace("，", ",").replace(";", ",")
         tags = [p.strip() for chunk in raw_tags.split(",") for p in chunk.strip().split() if p.strip()]
 
-        existing = self.store.get(raw_path)
         self.saved_entry = self.store.upsert(
             raw_path=raw_path,
             alias=alias,
-            note=self._note_edit.text().strip(),
+            note=self._note_edit.toPlainText().strip(),
             category=chosen_cat,
             tags=tags,
-            color=existing.color if existing else "#0F6CBD",
-            pinned=existing.pinned if existing else False,
+            color=self._selected_color or "#0F6CBD",
+            pinned=self._pin_chk.isChecked(),
         )
         self.accept()
 

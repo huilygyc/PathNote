@@ -52,9 +52,10 @@ class AppConfig:
     inline_pill_style: bool = False
     inline_text_color: str = "#0F6CBD"
 
-    # Optional auxiliary surfaces (off by default to keep Explorer clean)
+    # Optional auxiliary surfaces
     show_companion_panel: bool = False
     show_hover_bubble: bool = False
+    hover_expand_long_notes: bool = True
 
     show_unaliased_in_panel: bool = True
     companion_dock_side: str = "right"   # "right" | "left"

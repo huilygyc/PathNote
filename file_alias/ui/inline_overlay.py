@@ -1,6 +1,10 @@
 """
 Transparent click-through In-Place Overlay that renders '(别名或用途)' directly at the end
 of each file/folder name inside Windows Explorer and #32770 Open/Save File Dialogs.
+Supports:
+- Per-item semantic color swatches (with automatic Dark Mode contrast boost)
+- Graceful Icon / Tile view compact pill placement under thumbnail labels
+- Z-order occlusion region subtraction (context menus & popups never occluded)
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from PySide6.QtWidgets import QWidget
 from ..config import ConfigManager
 from ..inline_sensor import InlineItemAnchor, InlineViewSnapshot
 from .dpi import phys_rect_to_qt
+from .theme import resolve_inline_color
 from .toast import make_click_through_noactivate
 
 
@@ -37,11 +42,28 @@ def format_inline_parenthetical(alias: str, note: str, include_note: bool = True
     return f"({text})" if text else ""
 
 
+def has_expandable_long_note(alias: str, note: str, include_note: bool = True) -> bool:
+    """Return True if an entry has extra detail/long text worth expanding on mouse hover dwell."""
+    a = (alias or "").strip()
+    n = (note or "").strip()
+    if "\n" in n:
+        return True
+    if n and not include_note:
+        return True
+    if len(n) > 16:
+        return True
+    if len(a) > 18:
+        return True
+    if a and n and len(a) + len(n) > 22:
+        return True
+    return False
+
+
 class InlineAliasOverlay(QWidget):
     """
     Frameless, non-activating, 100% click-through canvas aligned over the Explorer / File Dialog
     item list viewport. Draws crisp '(别名或用途)' inline right after filenames with zero box artifacts
-    on white, hovered, or blue-selected Explorer rows.
+    on white, hovered, or blue-selected Explorer rows, and degrades gracefully in Icon/Tile views.
     """
 
     def __init__(self, config_mgr: ConfigManager) -> None:
@@ -63,6 +85,7 @@ class InlineAliasOverlay(QWidget):
         # Match Windows Explorer's native item list font (Microsoft YaHei UI 9pt)
         self._explorer_font = QFont("Microsoft YaHei UI", 9)
         self._alias_font = QFont("Microsoft YaHei UI", 9)
+        self._icon_pill_font = QFont("Microsoft YaHei UI", 8)
 
     def update_snapshot(self, snapshot: InlineViewSnapshot | None) -> None:
         if snapshot is None or not snapshot.items:
@@ -143,6 +166,7 @@ class InlineAliasOverlay(QWidget):
         p.setClipRegion(clip_region)
         fm_exp = QFontMetricsF(self._explorer_font)
         fm_alias = QFontMetricsF(self._alias_font)
+        fm_icon = QFontMetricsF(self._icon_pill_font)
 
         cfg = self.config_mgr.config
         include_note = getattr(cfg, "inline_include_note", True)
@@ -150,21 +174,90 @@ class InlineAliasOverlay(QWidget):
         custom_hex = getattr(cfg, "inline_text_color", "#0F6CBD") or "#0F6CBD"
 
         for anchor in snap.items:
-            self._draw_item_suffix(
-                p=p,
-                anchor=anchor,
-                vp_left=vp_qt.left(),
-                vp_top=vp_qt.top(),
-                vp_width=vp_qt.width(),
-                is_dark=snap.is_dark_bg,
-                fm_exp=fm_exp,
-                fm_alias=fm_alias,
-                include_note=include_note,
-                pill_style=pill_style,
-                custom_hex=custom_hex,
-            )
+            if snap.is_icon_view:
+                self._draw_icon_view_badge(
+                    p=p,
+                    anchor=anchor,
+                    vp_left=vp_qt.left(),
+                    vp_top=vp_qt.top(),
+                    vp_width=vp_qt.width(),
+                    vp_height=vp_qt.height(),
+                    is_dark=snap.is_dark_bg,
+                    fm_icon=fm_icon,
+                    custom_hex=custom_hex,
+                )
+            else:
+                self._draw_item_suffix(
+                    p=p,
+                    anchor=anchor,
+                    vp_left=vp_qt.left(),
+                    vp_top=vp_qt.top(),
+                    vp_width=vp_qt.width(),
+                    is_dark=snap.is_dark_bg,
+                    fm_exp=fm_exp,
+                    fm_alias=fm_alias,
+                    include_note=include_note,
+                    pill_style=pill_style,
+                    custom_hex=custom_hex,
+                )
 
         p.end()
+
+    def _draw_icon_view_badge(
+        self,
+        p: QPainter,
+        anchor: InlineItemAnchor,
+        vp_left: int,
+        vp_top: int,
+        vp_width: int,
+        vp_height: int,
+        is_dark: bool,
+        fm_icon: QFontMetricsF,
+        custom_hex: str,
+    ) -> None:
+        """Graceful compact pill centered right beneath the filename in Medium/Large/Extra-Large Icon views."""
+        label = (anchor.alias or anchor.note).strip()
+        if not label:
+            return
+
+        item_qt, _ = phys_rect_to_qt(anchor.name_rect)
+        rel_x = float(item_qt.left() - vp_left)
+        rel_bottom = float(item_qt.bottom() - vp_top)
+        box_w = max(72.0, float(item_qt.width()))
+        center_x = rel_x + box_w / 2.0
+
+        max_w = min(max(box_w + 18.0, 96.0), 164.0)
+        draw_str = fm_icon.elidedText(label, Qt.TextElideMode.ElideRight, max_w - 12.0)
+        text_w = fm_icon.horizontalAdvance(draw_str)
+
+        pill_w = min(max_w, text_w + 12.0)
+        pill_h = 17.0
+        px = max(3.0, min(float(vp_width) - pill_w - 3.0, center_x - pill_w / 2.0))
+        py = rel_bottom + 2.0
+        if py + pill_h > float(vp_height) - 2.0:
+            py = max(2.0, float(item_qt.top() - vp_top) - pill_h - 2.0)
+
+        text_color = resolve_inline_color(anchor.color, custom_hex, is_dark=is_dark)
+        bg_rect = QRectF(px, py, pill_w, pill_h)
+        path = QPainterPath()
+        path.addRoundedRect(bg_rect, 5.0, 5.0)
+        if is_dark:
+            p.fillPath(path, QColor(15, 23, 42, 232))
+            border_c = QColor(text_color.red(), text_color.green(), text_color.blue(), 135)
+        else:
+            p.fillPath(path, QColor(255, 255, 255, 240))
+            border_c = QColor(text_color.red(), text_color.green(), text_color.blue(), 110)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(border_c, 0.9))
+        p.drawPath(path)
+
+        p.setFont(self._icon_pill_font)
+        p.setPen(text_color)
+        p.drawText(
+            bg_rect,
+            int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine),
+            draw_str,
+        )
 
     def _draw_item_suffix(
         self,
@@ -209,6 +302,7 @@ class InlineAliasOverlay(QWidget):
             needs_overflow_backing = True
 
         text_w = fm_alias.horizontalAdvance(draw_str)
+        text_color = resolve_inline_color(anchor.color, custom_hex, is_dark=is_dark)
 
         if pill_style or needs_overflow_backing:
             pill_h = 18.0
@@ -217,19 +311,15 @@ class InlineAliasOverlay(QWidget):
             path = QPainterPath()
             path.addRoundedRect(bg_rect, 4.0, 4.0)
             if is_dark:
-                p.fillPath(path, QColor(30, 41, 59, 230))
-                p.setPen(QPen(QColor(100, 116, 139, 90), 0.8))
+                p.fillPath(path, QColor(30, 41, 59, 232))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(text_color.red(), text_color.green(), text_color.blue(), 110), 0.8))
                 p.drawPath(path)
             else:
-                p.fillPath(path, QColor(243, 246, 251, 236))
-                p.setPen(QPen(QColor(203, 213, 225, 160), 0.8))
+                p.fillPath(path, QColor(248, 250, 252, 240))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(text_color.red(), text_color.green(), text_color.blue(), 95), 0.8))
                 p.drawPath(path)
-
-        # Pure transparent background in normal mode -> blends seamlessly over white, hover, and blue-selected rows!
-        if is_dark:
-            text_color = QColor("#60A5FA") if custom_hex == "#0F6CBD" else QColor(custom_hex).lighter(135)
-        else:
-            text_color = QColor(custom_hex)
 
         p.setFont(self._alias_font)
         p.setPen(text_color)
